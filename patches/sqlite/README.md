@@ -19,7 +19,7 @@ Example, assuming the new SQLite has been downloaded into the current
 directory:
 
 ```bash
-export VERSION=3470000
+export VERSION=3530200
 unzip sqlite-src-$VERSION.zip
 mv sqlite-src-$VERSION sqlite-src-pristine
 unzip sqlite-src-$VERSION.zip  # yes, again

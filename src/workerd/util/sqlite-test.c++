@@ -5,6 +5,7 @@
 #include "sqlite.h"
 
 #include <fcntl.h>
+#include <sqlite3.h>
 
 #include <kj/refcount.h>
 #include <kj/test.h>
@@ -1772,10 +1773,115 @@ KJ_TEST("SQLite critical error handling for SQLITE_FULL") {
   });
 }
 
+// Regulator that, like SqlStorageRegulator, lets guest SQL use any name not starting with _cf_.
+class GuestSqlRegulator: public SqliteDatabase::Regulator {
+ public:
+  bool isAllowedName(kj::StringPtr name) const override {
+    return !name.startsWith("_cf_");
+  }
+};
+static GuestSqlRegulator guestRegulator;
+
+KJ_TEST("SQLite concat_ws() sizes its result from every separator and argument") {
+  // Regression test for CVE-2025-29087 / CVE-2025-3277 (fixed in SQLite 3.49.1) and the follow-up
+  // concat_ws() fix in SQLite 3.50.2. In SQLite 3.47.0, concatFuncCore() computed the result size
+  // as `(argc-1)*nSep` in 32-bit arithmetic and skipped empty arguments, so the buffer size and the
+  // bytes written could disagree. Fixed versions compute the size in 64 bits and join every
+  // non-NULL argument, including empty strings.
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::Vfs vfs(*dir);
+  SqliteDatabase db(vfs, kj::Path({"foo"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+
+  KJ_EXPECT(
+      db.run({.regulator = guestRegulator}, "SELECT concat_ws(',', 'a', '', 'b')").getText(0) ==
+      "a,,b");
+  KJ_EXPECT(
+      db.run({.regulator = guestRegulator}, "SELECT concat_ws(',', 'a', NULL, 'b')").getText(0) ==
+      "a,b");
+  KJ_EXPECT(db.run({.regulator = guestRegulator},
+                  "SELECT length(concat_ws(printf('%.*c', 20000, '-'), 'a', '', 'b'))")
+                .getInt(0) == 40002);
+
+  // A separator large enough to exceed SQLITE_LIMIT_LENGTH must fail cleanly.
+  KJ_EXPECT_THROW_MESSAGE("string or blob too big",
+      db.run({.regulator = guestRegulator},
+          "SELECT concat_ws(printf('%.*c', 100000, '-'), "
+          "'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', "
+          "'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y')"));
+}
+
+KJ_TEST("SQLite rejects queries with more aggregate terms than SQLITE_LIMIT_COLUMN") {
+  // Regression test for CVE-2025-6965 (fixed in SQLite 3.50.2). In SQLite 3.47.0 the number of
+  // aggregate terms in a query was not bounded, and their indexes are stored in 16-bit fields,
+  // which can corrupt memory. Fixed versions cap them at SQLITE_LIMIT_COLUMN, which workerd sets
+  // to 100.
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  SqliteDatabase::Vfs vfs(*dir);
+  SqliteDatabase db(vfs, kj::Path({"foo"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+
+  db.run("CREATE TABLE t (x INTEGER)");
+  db.run("INSERT INTO t VALUES (1)");
+
+  auto makeQuery = [](uint count) {
+    kj::Vector<kj::String> terms;
+    for (uint i = 0; i < count; i++) {
+      terms.add(kj::str("max(x+", i, ")"));
+    }
+    return kj::str("SELECT coalesce(", kj::strArray(terms, ", "), ") FROM t");
+  };
+
+  KJ_EXPECT(db.run({.regulator = guestRegulator}, makeQuery(100)).getInt(0) == 1);
+  KJ_EXPECT_THROW_MESSAGE(
+      "more than 100 aggregate terms", db.run({.regulator = guestRegulator}, makeQuery(120)));
+}
+
+KJ_TEST("SQLite FTS5 detects corrupt leaf pages instead of reading past them") {
+  // Regression test for the FTS5 out-of-bounds read / heap overflow fixes in SQLite 3.53.2
+  // (CVE-2026-11822 / CVE-2026-11824), based on upstream test fts5corrupt3-78. SQLite 3.53.1 and
+  // earlier read past the end of the malformed leaf below and returned a result.
+  //
+  // SQLITE_DBCONFIG_DEFENSIVE stops SqliteDatabase from writing FTS5 shadow tables, so the corrupt
+  // database is built with a raw connection and then loaded through SqliteDatabase.
+  auto dir = kj::newInMemoryDirectory(kj::nullClock());
+  {
+    size_t rawMemoryBytes = 0;
+    SqliteMemoryScope memoryScope(rawMemoryBytes, kj::maxValue);
+
+    sqlite3* raw = nullptr;
+    KJ_ASSERT(sqlite3_open(":memory:", &raw) == SQLITE_OK);
+    KJ_DEFER(sqlite3_close(raw));
+    KJ_ASSERT(sqlite3_exec(raw, R"(
+      CREATE VIRTUAL TABLE t1 USING fts5(a,b,c);
+      DELETE FROM t1_data;
+      INSERT INTO t1_data VALUES(1,X'245a2424');
+      INSERT INTO t1_data VALUES(10,X'000000000101010001010101');
+      INSERT INTO t1_data VALUES(137438953473,X'0000032b0230300102060102060102061f0203010203010203010832303136303630390102070102070102070101340102050102050102050101350102040102040102040207303030303030301c0204010204010204010662696e6172790306010202030601020203060102020306010202030601020203060102020306010202030601020203060102020306010202030601020203060102020108636f6d70696c657201200102020201020201066462737ccccccccccccccccccccccccccccccccccccccccccccbccccccccccccccccccccccccccccccccccccccccccccccca2cccccccccc461740702030102030102030204656275670402020102020102020106656e61626c6507020201020201020201020201020201020201020201020201020201020201020201020201020201020201020201020201020201020523d6763632d352e342e30203230313630363039584e4f4341534526010500430f17434f4d50494c45523d6763632d352e342e3020323031363036303958525452494d0d000000240ee00004a810000fe80fe00fd80fd00fc80fc00fb80fb00fa80fa00f980f900f880f800f780f700f680f60945736502060102020306010202030601020203060102020306010202030601020203060102020306010202030601020203060102020306010202030601020201046f6d59741f0202010202010202010572747265651945030102030102030402696d010601020203060102020306010202030601120203060102020306010202030601020203060102020306010202030601020203060102020306010202010a7468726561647361666522020201020201020201047674616207020401020401020401407801060cb102010601010201060101020106010102010601010201060101020106010102010601010201060e0102010601010201060101020106010102010601010201060101020106010102010601010201060101020106010102010601010201060101021106010102010601010201060101020106010102010601010201060101020106010102010601010201060101020106010102010601011201060101020106010102010601010201060101020106010102041513020c124413110f47130f0c0e11100f0e100f440f1040150f');
+    )",
+                  nullptr, nullptr, nullptr) == SQLITE_OK,
+        sqlite3_errmsg(raw));
+
+    sqlite3_int64 size = 0;
+    unsigned char* bytes = sqlite3_serialize(raw, "main", &size, 0);
+    KJ_ASSERT(bytes != nullptr);
+    KJ_DEFER(sqlite3_free(bytes));
+
+    dir->openFile(kj::Path({"foo"}), kj::WriteMode::CREATE)
+        ->writeAll(kj::arrayPtr(bytes, static_cast<size_t>(size)));
+  }
+
+  SqliteDatabase::Vfs vfs(*dir);
+  SqliteDatabase db(vfs, kj::Path({"foo"}), kj::WriteMode::MODIFY);
+
+  db.run({.regulator = guestRegulator}, "CREATE VIRTUAL TABLE t3 USING fts5vocab('t1', 'col')");
+  KJ_EXPECT_THROW_MESSAGE("database disk image is malformed",
+      db.run({.regulator = guestRegulator}, "SELECT count(rowid) FROM t3 WHERE term >= 'nsocse'")
+          .getInt(0));
+}
+
 KJ_TEST("SQLite Regulator blocks RENAME TO reserved name") {
   // Regression test: ALTER TABLE ... RENAME TO must be checked against the regulator's
   // isAllowedName for the DESTINATION name, not just the source.  Without the SQLite
-  // patch (0005-authorizer-rename-to-destination-name.patch), the authorizer only sees
+  // patch (0004-authorizer-rename-to-destination-name.patch), the authorizer only sees
   // the source table name, allowing renames into the _cf_ reserved namespace.
 
   TempDirOnDisk dir;
